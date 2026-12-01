@@ -1,22 +1,53 @@
-# Training preprocessing settings, read by build_dataset.py (python -m preprocessing.build_dataset).
+# Rising-bubble preprocessing settings, read by build_dataset.py and inspect_raw.py
+# (python -m preprocessing.build_dataset, from neural-chart-2d-multiphase/).
 # A copy is stored in the training file (attribute preprocessing_config).
 
-paths:                    # relative to this file; --raw and --out override them
-  raw: ../euler1d_data/data/step1_sod_pr_raw.h5
-  out: ../data/step1_sod_pr.h5
+paths:                    # relative to this file
+  raw_dir: ../data/raw    # the downloaded HF repo: bubble_%03i.hdf5 and train_val_test.json
+  out: ../data/rising_bubble.h5
 
-T_train: 0.16             # training horizon: train on t <= T_train; (T_train, t_max] is held out
+workers: 2                # worker processes, one case each; about 0.3 GB each. 1 = no subprocesses (lowest memory)
 
-workers: 4                # worker processes, one case each at a time; null = all cores
+channels:                 # per field: a list of channel-name aliases (case-insensitive), or an int index.
+  alpha: [alpha, alpha.phase1, alpha.phase2, alpha.water, alpha.air, alpha1, alpha_water, volume_fraction, volumefraction, vof, phase_fraction]
+  p:     [p, p_rgh, pressure, dynamic_pressure]
+  u:     [u, ux, u_x, ux_, velocity_x, vel_x, vx, "u.x"]
+  v:     [v, uy, u_y, velocity_y, vel_y, vy, "u.y"]
+                          # run inspect_raw first: if a name is not matched, put the index here (e.g. alpha: 0)
 
-jump_flags:               # face tests on normalized jumps (jump_flags.py); thresholds are guesses to tune
-  t_min: 0.02             # snapshots before this are flagged -1 (ignored): the waves are too close together
-  tau_s: 0.02             # shock: pressure jump g_p > tau_s ...
-  tau_v: 0.005            # ... with compression g_v < -tau_v
-  tau_c: 0.02             # contact: density jump g_rho > tau_c ...
-  tau_c_p: 0.005          # ... at nearly constant pressure g_p < tau_c_p
+physics:                  # from the dataset card
+  rho_liquid: 1000.0      # kg/m^3, phase 1 (nu1 in [0.001, 0.05])
+  rho_gas: 1.0            # kg/m^3, phase 2 (nu2 in [0.0005, 1])
+  g: 0.98                 # m/s^2, gravity (0, -g)
+  sigma: 1.96             # N/m, surface tension (stored as an attribute; the model's [p] = sigma kappa needs it)
+  gas_area_frac: 0.098    # pi R^2 / (Lx Ly) with R = 0.25: used to tell which phase alpha = 1 marks
 
-classes:                  # entropy classes (classes.py); uses the jump_flags t_min; values are guesses to tune
-  tol: 0.02               # entropy tolerance: within tol of a level = gas from it; above it by more = shocked
-  tol_p: 0.02             # also shocked: p > (1 + tol_p) * the gas's initial p (weak shocks barely raise entropy)
-  flag_margin: 3          # cells within this many cells of a flagged face are -1 (smeared contact or shock)
+alpha_is_gas: auto        # auto | true | false. auto: from the t = 0 mean of alpha (bubble is about 10% of the area)
+pressure: auto            # auto | p | p_rgh: what the raw pressure channel is. auto = p_rgh if the channel is named p_rgh.
+                          # p_rgh (the dataset's case) is converted to the real pressure p = p_rgh - rho g (y - h_ref),
+                          # with rho from alpha, as interFoam defines it. p_rgh jumps by about (rho_l - rho_g) g y
+                          # across the interface; p is continuous there up to sigma kappa (about 8 Pa)
+h_ref: 0.0                # m, interFoam's hRef (0 unless the case set one)
+p_offset: 4000.0          # Pa, added to the stored p so it stays > 0 for the softplus head. p_rgh spans about
+                          # -1163 .. 478, and the hydrostatic part adds down to -rho_l g Ly = -1960, so p reaches about
+                          # -3100. Check the printed min per case: the build stops if any p + p_offset <= 0
+
+dt: 0.05                  # s, snapshot spacing every case must have
+t_end: 3.0                # s, snapshots after this are dropped; all cases must then have the same times
+T_train: 3.0              # s, training horizon: the full run, so breakup (e.g. t = 2.6 s) is in training. No held-out time band;
+                          # generalization is tested on the log10 nu1 OOD band. Lower it (e.g. 2.75) to get a short time band back
+
+splits:                   # train / val / test from train_val_test.json, then an OOD band in log10 nu1 is moved out
+  ood_param: 0            # index into logvis: 0 = log10 nu1 (liquid), 1 = log10 nu2 (gas)
+  ood_side: high          # high | low: hold out the top or the bottom of the range
+  ood_quantile: 0.15      # band = the top (or bottom) 15% of train + val by that parameter; every case in the band,
+                          # test cases included, goes to test_ood (guess; tune)
+  ood_threshold: null     # or a fixed log10 value for the band edge (overrides ood_quantile)
+
+labels:
+  t_min: 0.0              # snapshots before this get flags -1 and classes -1 (none by default: the bubble is sharp at t = 0)
+  flag_margin: 2          # cells within this many cells of a flagged face, along x or y, get class -1 (the VOF band)
+
+checks:
+  vol_tol: 0.02           # mark cases whose gas volume drifts by more than this fraction
+  min_bubble_cells: 4     # gas components smaller than this many cells count as specks, not bubbles (breakup count)

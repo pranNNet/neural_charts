@@ -1,477 +1,315 @@
+'''
+Training loop for the localfield arms on the rising bubble: the neural-chart-2d-multiphase loop with the encoder
+removed. Run from neural-chart-2d-localfield/:
+
+    python -m train.trainloop --cfg free                 # configs/models_cfg/free/{model,train}_config.yaml
+    python -m train.trainloop --cfg main                 # the constrained arm (jump_mode on, normal_stress)
+    python -m train.trainloop --cfg baseline             # the one-region baseline (no stage 1)
+    python -m train.trainloop --cfg free --max_cases 4 --epochs 2      # quick run
+
+Stages:
+    1  geometry        LevelSetsNet (its CNN included): CE on the classes + boundary loss on the flags at t_n, every cell
+    2  field           FieldNet (its CNN included): normalized L1 at t_n+1 on sampled points; geometry frozen
+    3  finetune        LevelSetsNet (geo_lr) + FieldNet (field_lr): L1 + lambda_ce (CE + boundary at n and n+1)
+                       + lambda_alpha alpha L1
+The baseline (architecture.ablation.geometry: none) runs stages 2 and 3 only, with the same epochs and lr.
+
+Changes from the multiphase loop (LOCAL FIELDS, PLAN.md section 1):
+  - no encoder, no latents: each CNN reads the 6-channel input (rho, u, v, p and the two log10 nu as constant
+    fields, helper.model_input) and the model reads its features at each point
+  - no geometry refit and no frozen z_geo copy: nothing is shared between the geometry and the fields any more
+  - the input standardization lives in the model (model.w_mean / w_std [6]); the L1 divides by model.w_std[:4]
+  - checkpoints hold {'model': ...} only
+'''
 from pathlib import Path
 import os
+import math
 import yaml
-import numpy as np
 
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
 
-from model.neural_chart import NeuralChart1DST
-from train.dataset import load_splits, RolloutDataset
-from train.helper import geometry_loss, cell_L1, front_loss, rollout_L1, val_L1
-from train.helper import geo_net
+from model.neural_chart import NeuralChart2D
+from model.geometry import domain
+from train.dataset import PairDataset
+from train.helper import (predict, make_scheduler, geometry_loss, cell_L1, alpha_L1, front_loss,
+                          front_loss_sampled, sample_points, full_points, validate, validate_geometry, geo_net)
+from train.nan_guard import bad_step
 
 torch.backends.cuda.matmul.allow_tf32 = True
+ROOT = Path(__file__).parent.parent
 
 # ======================================================================================
-# NaN guard
+# One stage: the shared loop (optimizer step, NaN guard, logging, validation, best checkpoint)
 # ======================================================================================
 
-NAN_PATIENCE = 20       # consecutive non-finite steps before a stage gives up
+def run_stage(tag, model, params, optimizer, scheduler, step_fn, train_loader, val_fn, select,
+              epochs, config, writer, checkpoint, x_cell, min_epoch=0):
+    '''
+    step_fn(batch) -> (loss, logs, W_in, pts): the loss to minimize (without lambda_z), scalars to log, and what the
+    NaN guard saves. val_fn() -> dict of val metrics; select is the key that picks the best checkpoint (lowest).
+    Saves the incoming state first, so a checkpoint exists even if every val is NaN; reloads the best at the end.
+    min_epoch: no best-checkpoint update before this epoch (the constrained arm's ramp); the last epoch always counts.
+    '''
+    misc = config['misc']
+    every = misc.get('val_every', 10)
+    os.makedirs(os.path.dirname(checkpoint), exist_ok=True)
+    save = lambda: torch.save({'model': model.state_dict()}, checkpoint)
+    save()
+    step, best = 0, math.inf
+    print(f'Beginning {tag} ({epochs} epochs, {len(train_loader)} steps each)')
+    for epoch in range(epochs):
+        tot, n_ok = 0.0, 0
+        for batch in train_loader:
+            batch = {k: v.to(misc['device']) for k, v in batch.items()}
+            loss, logs, W_in, pts = step_fn(batch)
+            total = loss
 
-def guarded_step(loss, params, optimizer, clip, state):
-    '''Clip, then step only if the loss and the gradient norm are finite. A non-finite step is skipped (no weight
-    update, so Adam's moments stay clean); NAN_PATIENCE in a row raises FloatingPointError, which stops this
-    model's run. state: {'bad': consecutive, 'total': all skipped}, one per stage.'''
-    gn = torch.nn.utils.clip_grad_norm_(params, clip)
-    if torch.isfinite(loss) and torch.isfinite(gn):
-        optimizer.step()
-        state['bad'] = 0
-        return True
+            optimizer.zero_grad(set_to_none=True)
+            total.backward()
+            gn = torch.nn.utils.clip_grad_norm_(params, misc['grad_clip'])
+            if bad_step(total, gn, step, tag, model, optimizer, batch, W_in, pts, x_cell, writer):
+                optimizer.zero_grad(set_to_none=True)
+                scheduler.step()
+                step += 1
+                continue
+            optimizer.step()
+            scheduler.step()
+
+            if step % misc.get('log_every', 10) == 0:
+                writer.add_scalar(f'{tag}/train_loss', loss.item(), step)
+                writer.add_scalar(f'{tag}/grad_norm', gn.item(), step)
+                writer.add_scalar(f'{tag}/lr', scheduler.get_last_lr()[0], step)
+                for k, v in logs.items():
+                    writer.add_scalar(f'{tag}/loss/{k}', float(v), step)
+            tot, n_ok, step = tot + loss.item(), n_ok + 1, step + 1
+
+        print(f'{tag} epoch {epoch + 1}: train loss {tot / max(n_ok, 1):.5f}', flush=True)
+        jl = {k[5:]: v for k, v in logs.items() if k.startswith('jump/')}   # constrained arm, last step of the epoch
+        if jl:
+            print(f'{tag} epoch {epoch + 1} jump (last step): ' + ', '.join(f'{k} {v:.3g}' for k, v in jl.items()), flush=True)
+        if (epoch + 1) % every == 0 or epoch + 1 == epochs:
+            model.eval()
+            val = val_fn()
+            model.train()
+            for k, v in val.items():
+                writer.add_scalar(f'{tag}/val/{k}', v, step)
+            print(f'{tag} VAL epoch {epoch + 1}: ' + ', '.join(f'{k} {v:.4g}' for k, v in val.items()), flush=True)
+            if epoch + 1 >= min_epoch and val[select] < best:
+                best = val[select]
+                save()
+
     optimizer.zero_grad(set_to_none=True)
-    state['bad'] += 1
-    state['total'] += 1
-    print(f'NaN GUARD: non-finite loss or gradient, step skipped ({state["total"]} so far, {state["bad"]} in a row)',
-          flush=True)
-    if state['bad'] >= NAN_PATIENCE:
-        raise FloatingPointError(f'{NAN_PATIENCE} non-finite steps in a row; stopping this run')
-    return False
+    state = torch.load(checkpoint, map_location=misc['device'])
+    model.load_state_dict(state['model'])
+    print(f'{tag} complete, best val {select} {best:.5g}\n')
+
+def jump_logs(out):
+    '''Constrained arm only: the size of the pressure jump and the liquid slope at the band, and how often dp_max
+    bites. Empty otherwise.'''
+    j = out.get('jump')
+    if not j or 'dp' not in j or len(j['dp']) == 0:
+        return {}
+    dp, dv = j['dp_raw'].detach().abs(), j['dvn_dn'].detach().abs()
+    return {'jump/dp_median': dp.median().item(), 'jump/dp_max': dp.max().item(),
+            'jump/dvn_dn_median': dv.median().item(), 'jump/dvn_dn_max': dv.max().item(),
+            'jump/dp_clamped': float(j['dp_clamped'])}
+
+def draw_points(batch, config):
+    '''The sampled cells for this batch (data.points_per_snapshot), or every cell when it is null.'''
+    d = config['data']
+    if not d.get('points_per_snapshot'):
+        return None
+    return sample_points(batch['flags_x'], batch['flags_y'], d['points_per_snapshot'],
+                         near=d.get('near_cells', 3), frac_near=d.get('near_frac', 0.5))
 
 # ======================================================================================
-# Stage 1: geometry (segmentation of W^n)
+# Stages
 # ======================================================================================
 
-def train_geometry(model,
-                   train_loader, val_loader,
-                   x_cell, writer,
-                   config = Path(__file__).parent.parent / 'configs' / 'train_config.yaml',
-                   checkpoint_dir = Path(__file__).parent.parent / 'results' / 'stage1.pt',
-                   tag = 'stage1'):                 # tensorboard prefix
-
-    os.makedirs(os.path.dirname(checkpoint_dir), exist_ok=True)
-
-    # enable training on LevelSetsNet only (its CNN + INR head)
+def train_geometry(model, loaders, x_cell, writer, config, checkpoint, tag='stage1'):
+    '''Stage 1: LevelSetsNet, its CNN included.'''
+    cfg = config['geometry']
     model.requires_grad_(False)
     model.LevelSetsNet.requires_grad_(True)
-
-    # set up training components
     params = list(model.LevelSetsNet.parameters())
-    optimizer = torch.optim.Adam(params, lr=config['geometry']['lr'])
+    optimizer = torch.optim.Adam(params, lr=cfg['lr'])
+    scheduler = make_scheduler(optimizer, cfg['epochs'] * len(loaders[0]), cfg['lr_min'], cfg.get('warmup_steps', 0))
 
-    step_tot = config['geometry']['epochs'] * len(train_loader)
-    scheduler = SequentialLR(optimizer,
-                             [LinearLR(optimizer, 0.01, 1.0, config['geometry']['warmup_steps']),
-                              CosineAnnealingLR(optimizer, step_tot - config['geometry']['warmup_steps'],
-                                                eta_min = config['geometry']['lr_min'])],
-                                                [config['geometry']['warmup_steps']])
+    def step_fn(batch):
+        loss, parts = geometry_loss(model, batch, x_cell, cfg['lambda_ce'])
+        return loss, {k: v.item() for k, v in parts.items() if k != 'phi'}, batch['W_in'], None
 
-    #validation/checkpointing purposes
-    step, best = 0, torch.inf
-    nan_guard = {'bad': 0, 'total': 0}
+    run_stage(tag, model, params, optimizer, scheduler, step_fn, loaders[0],
+              lambda: validate_geometry(model, loaders[1], x_cell, cfg['lambda_ce']), 'loss',
+              cfg['epochs'], config, writer, checkpoint, x_cell)
 
-    torch.save({'model': model.state_dict()}, checkpoint_dir)   # AUDIT 9: a checkpoint exists even if every val is NaN
-    print(f"Beginning {tag} Training...")
-    for epoch in range(config['geometry']['epochs']):
-        print(f"-------------------------------\nEpoch {epoch+1}\n-------------------------------")
-        tot_loss = 0
-
-        for batch in train_loader:
-            batch = {key: val.to(x_cell.device) for key, val in batch.items()}
-
-            # DISTANCE TARGET: Huber of the zone scores vs phi* at t_n (centres + 1 random point per cell), replaces
-            # CE + boundary loss. LOCAL GEOMETRY: no latent
-            loss = geometry_loss(model, batch, x_cell)
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-
-            nets = {'geo_conv': model.LevelSetsNet.features, 'geo_inr': model.LevelSetsNet.net}
-            for name, net in nets.items():
-                g = [p.grad for p in net.parameters() if p.grad is not None]
-                if g:   # frozen nets have no grads, skip them
-                    writer.add_scalar(f'{tag}/grad_norm/{name}', torch.linalg.vector_norm(torch.stack([x.norm() for x in g])).item(), step)
-
-            guarded_step(loss, params, optimizer, config['misc']['grad_clip'], nan_guard)   # NaN GUARD
-            scheduler.step()
-
-            writer.add_scalar(f'{tag}/train_loss', loss.item(), step)
-            writer.add_scalar(f'{tag}/schedule/lr', scheduler.get_last_lr()[0], step)
-
-            step += 1
-            tot_loss += loss.item() if torch.isfinite(loss) else 0.0
-
-        print('TRAIN:')
-        print(f"loss: {tot_loss / len(train_loader):>7f}")
-        #validation evaluation
-        if (epoch+1)%25 == 0:
-            print(f'VALIDATION [Epoch {epoch+1}]:')
-            vals= []
-            with torch.no_grad():
-                for batch in val_loader:
-                    batch = {key: val.to(x_cell.device) for key, val in batch.items()}
-                    vals.append(geometry_loss(model, batch, x_cell).item())
-
-                val = np.mean(vals)
-                writer.add_scalar(f'{tag}/val_loss', val, step)
-                if val < best:
-                    best = val
-                    torch.save({'model': model.state_dict()},
-                                checkpoint_dir)
-
-                print(f"loss: {val:>7f}")
-
-    optimizer.zero_grad(set_to_none=True)
-    print(f"{tag} Training Complete!")
-    print('\n')
-    state = torch.load(checkpoint_dir)
-    model.load_state_dict(state['model'])
-
-# ======================================================================================
-# Stage 2: field (one step, cut blend)
-# ======================================================================================
-
-def train_field(model,
-                train_loader, val_loader,
-                x_cell, writer,
-                config = Path(__file__).parent.parent / 'configs' / 'train_config.yaml',
-                checkpoint_dir = Path(__file__).parent.parent / 'results' / 'stage2.pt'):
-
-    os.makedirs(os.path.dirname(checkpoint_dir), exist_ok=True)
-
-    # enable training on FieldNet only (LOCAL FIELDS: its FieldFeatureCNN included; no encoder)
+def train_field(model, loaders, x_cell, writer, config, checkpoint, tag='stage2'):
+    '''Stage 2: FieldNet (its CNN included) on the normalized L1; geometry frozen.
+    The alpha loss is logged only: with the geometry frozen it has no gradient.
+    Constrained arm: the constraint is off here unless field.constraint is true (untrained fields give noise slopes,
+    and targets built from them wrecked the first main-arm runs); it comes on in stage 3.'''
+    cfg = config['field']
+    c = constraint(model)
+    if c is not None:
+        c.apply = bool(cfg.get('constraint', False))
+        print(f'{tag}: interface constraint {"on" if c.apply else "off"}')
     model.requires_grad_(False)
     model.FieldNet.requires_grad_(True)
-
-    # set up training components
     params = list(model.FieldNet.parameters())
-    optimizer = torch.optim.Adam(params, lr=config['field']['lr'])
-
-    step_tot = config['field']['epochs']*len(train_loader)
-    scheduler = SequentialLR(optimizer,
-                             [LinearLR(optimizer, 0.01, 1.0, config['field']['warmup_steps']),
-                              CosineAnnealingLR(optimizer, step_tot - config['field']['warmup_steps'],
-                                                eta_min = config['field']['lr_min'])],
-                                                [config['field']['warmup_steps']])
-
-    #cvalidation/heckpointing purposes
-    step, best = 0, torch.inf
-    nan_guard = {'bad': 0, 'total': 0}
-    noise = config['misc']['noise_std'] * model.w_std.view(-1)                 # [3], per variable
-
-    torch.save({'model': model.state_dict()}, checkpoint_dir)   # AUDIT 9: a checkpoint exists even if every val is NaN
-    print("Beginning Stage 2 Training...")
-    for epoch in range(config['field']['epochs']):
-        print(f"-------------------------------\nEpoch {epoch+1}\n-------------------------------")
-        tot_loss = 0
-
-        for batch in train_loader:
-            batch = {key: val.to(x_cell.device) for key, val in batch.items()}
-
-            # noisy W^n in, L1 at t_{n+1}
-            W_in = batch['W_in'] + noise * torch.randn_like(batch['W_in'])
-            loss, _ = cell_L1(model, W_in, batch['W_out'][:, 0], x_cell)
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-
-            nets = {'geo': geo_net(model), 'field': model.FieldNet}
-            for name, net in nets.items():
-                if net is None:              # one-region baseline has no geometry net
-                    continue
-                g = [p.grad for p in net.parameters() if p.grad is not None]
-                if g and (step % 10 == 0):   # frozen nets have no grads, skip them
-                    writer.add_scalar(f'stage2/grad_norm/{name}', torch.linalg.vector_norm(torch.stack([x.norm() for x in g])).item(), step)
-
-            guarded_step(loss, params, optimizer, config['misc']['grad_clip'], nan_guard)   # NaN GUARD
-            scheduler.step()
-
-            writer.add_scalar('stage2/train_loss', loss.item(), step)
-            writer.add_scalar('stage2/schedule/lr', scheduler.get_last_lr()[0], step)
-
-            step += 1
-            tot_loss += loss.item() if torch.isfinite(loss) else 0.0
-
-        print('TRAIN:')
-        print(f"loss: {tot_loss / len(train_loader):>7f}")
-        #validation evaluation
-        if (epoch+1)%25 == 0:
-
-            val = val_L1(model, val_loader, x_cell)
-            writer.add_scalar('stage2/val_loss', val, step)
-            if val < best:
-                best = val
-                torch.save({'model': model.state_dict()},
-                            checkpoint_dir)
-
-            print(f'VALIDATION [Epoch {epoch+1}]:')
-            print(f"loss: {val:>7f}")
-
-    optimizer.zero_grad(set_to_none=True)
-    print("Stage 2 Training Complete!")
-    print('\n')
-    state = torch.load(checkpoint_dir)
-    model.load_state_dict(state['model'])
-
-# ======================================================================================
-# Stage 3: fine-tuning (one step, + front loss at n and n+1)
-# ======================================================================================
-
-def finetune(model,
-             train_loader, val_loader,
-             x_cell, writer,
-             config = Path(__file__).parent.parent / 'configs' / 'train_config.yaml',
-             checkpoint_dir = Path(__file__).parent.parent / 'results' / 'stage3.pt'):
-
-    os.makedirs(os.path.dirname(checkpoint_dir), exist_ok=True)
-
-    # enable training on everything for fine-tuning
-    model.requires_grad_(True)
-
-    # set up training components (LOCAL FIELDS: each module brings its own CNN, no encoder)
-    geo_params = list(geo_net(model).parameters()) if geo_net(model) is not None else []
-    field_encode_params = list(model.FieldNet.parameters())
-    optimizer = torch.optim.Adam([{'params': geo_params, 'lr': config['finetune']['geo_lr']},
-                                  {'params': field_encode_params, 'lr': config['finetune']['field_lr']}])
-
-    step_tot = config['finetune']['epochs']*len(train_loader)
-    scheduler = CosineAnnealingLR(optimizer, step_tot,
-                                  eta_min = config['finetune']['lr_min']
-                                  )
-
-    #cvalidation/heckpointing purposes
-    step, best = 0, torch.inf
-    nan_guard = {'bad': 0, 'total': 0}
-    noise = config['misc']['noise_std'] * model.w_std.view(-1)
-
-    torch.save({'model': model.state_dict()}, checkpoint_dir)   # AUDIT 9: a checkpoint exists even if every val is NaN
-    print("Beginning Stage 3 Training...")
-    for epoch in range(config['finetune']['epochs']):
-        print(f"-------------------------------\nEpoch {epoch+1}\n-------------------------------")
-        tot_loss = 0
-
-        for batch in train_loader:
-            batch = {key: val.to(x_cell.device) for key, val in batch.items()}
-
-            # noisy W^n in, L1 at t_{n+1}, plus CE at n and on the advected scores at n+1
-            W_in = batch['W_in'] + noise * torch.randn_like(batch['W_in'])
-            loss, out = cell_L1(model, W_in, batch['W_out'][:, 0], x_cell)     # cut blend (forward)
-
-            if out['phi_hat'] is not None:       # one-region arm has no geometry
-                ce = front_loss(out, batch['fronts'][:, :2], x_cell)     # DISTANCE TARGET at n and n+1
-                loss = loss + config['finetune']['lambda_ce'] * ce
-                writer.add_scalar('stage3/loss/front', ce, step)
-
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-
-            nets = {'geo': geo_net(model), 'field': model.FieldNet}
-            for name, net in nets.items():
-                if net is None:
-                    continue
-                g = [p.grad for p in net.parameters() if p.grad is not None]
-                if g and (step % 10 == 0):   # frozen nets have no grads, skip them
-                    writer.add_scalar(f'stage3/grad_norm/{name}', torch.linalg.vector_norm(torch.stack([x.norm() for x in g])).item(), step)
-
-            guarded_step(loss, geo_params + field_encode_params, optimizer, config['misc']['grad_clip'], nan_guard)   # NaN GUARD
-            scheduler.step()
-
-            writer.add_scalar('stage3/train_loss', loss.item(), step)
-            writer.add_scalar('stage3/schedule/lr_geo', scheduler.get_last_lr()[0], step)
-            writer.add_scalar('stage3/schedule/lr_field_enc', scheduler.get_last_lr()[-1], step)
-
-            step += 1
-            tot_loss += loss.item() if torch.isfinite(loss) else 0.0
-
-        print('TRAIN:')
-        print(f"loss: {tot_loss / len(train_loader):>7f}")
-        #validation evaluation
-        if (epoch+1)%25 == 0:
-
-            val = val_L1(model, val_loader, x_cell)
-            writer.add_scalar('stage3/val_loss', val, step)
-            if val < best:
-                best = val
-                torch.save({'model': model.state_dict()},
-                        checkpoint_dir)
-
-            print(f'VALIDATION [Epoch {epoch+1}]:')
-            print(f"loss: {val:>7f}")
-
-    optimizer.zero_grad(set_to_none=True)
-    print("Stage 3 Training Complete!")
-    print('\n')
-    state = torch.load(checkpoint_dir)
-    model.load_state_dict(state['model'])
-
-# ======================================================================================
-# Stage 4: rollout
-# ======================================================================================
-
-def train_rollout(model,
-                  train_loaders, val_loader,
-                  x_cell, writer,
-                  config = Path(__file__).parent.parent / 'configs' / 'train_config.yaml',
-                  checkpoint_dir = Path(__file__).parent.parent / 'results' / 'stage4.pt'):
-    '''train_loaders: one R-step loader per entry of rollout.R. val_loader: full rollouts (R = None).'''
-
-    os.makedirs(os.path.dirname(checkpoint_dir), exist_ok=True)
-    cfg = config['rollout']
-
-    # everything trains, at one lower lr (LOCAL FIELDS: no encoder)
-    model.requires_grad_(True)
-    params = list(model.parameters())
     optimizer = torch.optim.Adam(params, lr=cfg['lr'])
+    scheduler = make_scheduler(optimizer, cfg['epochs'] * len(loaders[0]), cfg['lr_min'], cfg.get('warmup_steps', 0))
+    noise_std = config['misc']['noise_std']
 
-    step_tot = cfg['epochs_per_R'] * sum(len(loader) for loader in train_loaders)
-    scheduler = CosineAnnealingLR(optimizer, step_tot, eta_min = cfg['lr_min'])
+    def step_fn(batch):
+        w_std = model.w_std.view(-1)[:4]
+        W_in = batch['W_in'] + noise_std * w_std * torch.randn_like(batch['W_in'])
+        pts = draw_points(batch, config) or full_points(len(W_in), len(x_cell), x_cell.device)
+        out = predict(model, W_in, batch['logvis'], x_cell, pts)
+        loss = cell_L1(out, batch, pts, w_std)
+        logs = {'L1': loss.item()}
+        a = alpha_L1(out, batch, pts)
+        if a is not None:
+            logs['alpha'] = a.item()
+        logs.update(jump_logs(out))
+        return loss, logs, W_in, pts
 
-    step = 0
-    nan_guard = {'bad': 0, 'total': 0}
-    best = val_L1(model, val_loader, x_cell)        # AUDIT fix: stage 4 keeps the incoming model unless it beats it
+    run_stage(tag, model, params, optimizer, scheduler, step_fn, loaders[0],
+              lambda: validate(model, loaders[1], x_cell), 'L1', cfg['epochs'], config, writer, checkpoint, x_cell)
 
-    torch.save({'model': model.state_dict()}, checkpoint_dir)   # AUDIT 9: a checkpoint exists even if every val is NaN
-    print("Beginning Stage 4 Training...")
-    for R, train_loader in zip(cfg['R'], train_loaders):
-        for epoch in range(cfg['epochs_per_R']):
-            print(f"-------------------------------\nR = {R}, Epoch {epoch+1}\n-------------------------------")
-            tot_loss = 0
+def constraint(model):
+    '''The jump rule of a constrained arm (jump_mode on), or None.'''
+    return model.jump if getattr(model, 'jump_mode', None) == 'on' else None
 
-            for batch in train_loader:
-                batch = {key: val.to(x_cell.device) for key, val in batch.items()}
+def finetune(model, loaders, x_cell, writer, config, checkpoint, tag='stage3'):
+    '''Stage 3: geometry (geo_lr) and FieldNet (field_lr) together, CNNs included.
+    Loss: L1 + lambda_ce * front loss (CE + boundary at n and on the advected scores at n+1) + lambda_alpha * alpha L1.
+    Constrained arm: the constraint is on, its strength ramped linearly from 0 to 1 over the first
+    finetune.constraint_ramp of the steps; no best checkpoint is taken before the ramp is done.'''
+    cfg = config['finetune']
+    c = constraint(model)
+    n_steps = cfg['epochs'] * len(loaders[0])
+    ramp_steps = int(cfg.get('constraint_ramp', 0.0) * n_steps) if c is not None else 0
+    min_epoch = math.ceil(ramp_steps / len(loaders[0])) if ramp_steps else 0
+    count = {'k': 0}
+    if c is not None:
+        c.apply = True
+        c.ramp = 0.0 if ramp_steps else 1.0
+        print(f'{tag}: interface constraint on, ramp over {ramp_steps} steps; best checkpoint from epoch {max(min_epoch, 1)}')
+    model.requires_grad_(True)
+    geo_params = list(geo_net(model).parameters()) if geo_net(model) is not None else []
+    field_params = list(model.FieldNet.parameters())
+    optimizer = torch.optim.Adam([{'params': geo_params, 'lr': cfg['geo_lr']},
+                                  {'params': field_params, 'lr': cfg['field_lr']}])
+    scheduler = make_scheduler(optimizer, cfg['epochs'] * len(loaders[0]), cfg['lr_min'], cfg.get('warmup_steps', 0))
+    noise_std = config['misc']['noise_std']
 
-                loss = rollout_L1(model, batch, x_cell, cfg.get('detach', False),
-                                      cfg['lambda_ce'])                  # distance-target front loss keeps the fronts on the data
+    def step_fn(batch):
+        if ramp_steps:
+            count['k'] += 1
+            c.ramp = min(1.0, count['k'] / ramp_steps)
+        w_std = model.w_std.view(-1)[:4]
+        W_in = batch['W_in'] + noise_std * w_std * torch.randn_like(batch['W_in'])
+        sampled = draw_points(batch, config)
+        pts = sampled or full_points(len(W_in), len(x_cell), x_cell.device)
+        out = predict(model, W_in, batch['logvis'], x_cell, pts)
+        l1 = cell_L1(out, batch, pts, w_std)
+        loss, logs = l1, {'L1': l1.item()}
+        if out['phi_hat'] is not None:                                  # level-set arm
+            front = front_loss_sampled(out, batch, pts) if sampled else front_loss(out, batch)
+            a = alpha_L1(out, batch, pts)
+            loss = loss + cfg['lambda_ce'] * front + cfg.get('lambda_alpha', 0.0) * a
+            logs.update(front=front.item(), alpha=a.item(), **jump_logs(out))
+            if c is not None:
+                logs['jump/ramp'] = c.ramp
+        return loss, logs, W_in, pts
 
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-
-                # AUDIT 9: grad-norm logging, same block as stage 3
-                nets = {'geo': geo_net(model), 'field': model.FieldNet}
-                for name, net in nets.items():
-                    if net is None:
-                        continue
-                    g = [p.grad for p in net.parameters() if p.grad is not None]
-                    if g and (step % 10 == 0):
-                        writer.add_scalar(f'stage4/grad_norm/{name}', torch.linalg.vector_norm(torch.stack([x.norm() for x in g])).item(), step)
-
-                guarded_step(loss, params, optimizer, config['misc']['grad_clip'], nan_guard)   # NaN GUARD
-                scheduler.step()
-
-                writer.add_scalar('stage4/train_loss', loss.item(), step)
-                writer.add_scalar('stage4/schedule/lr', scheduler.get_last_lr()[0], step)
-                writer.add_scalar('stage4/schedule/R', R, step)
-
-                step += 1
-                tot_loss += loss.item() if torch.isfinite(loss) else 0.0
-
-            print('TRAIN:')
-            print(f"loss: {tot_loss / len(train_loader):>7f}")
-            #validation evaluation: full rollout t0 -> T_train, comparable across R
-            if (epoch+1)%25 == 0 or epoch+1 == cfg['epochs_per_R']:
-
-                val = val_L1(model, val_loader, x_cell)
-                writer.add_scalar('stage4/val_loss', val, step)
-                if val < best:
-                    best = val
-                    torch.save({'model': model.state_dict()},
-                               checkpoint_dir)
-
-                print(f'VALIDATION [R = {R}, Epoch {epoch+1}]:')
-                print(f"loss: {val:>7f}")
-
-    optimizer.zero_grad(set_to_none=True)
-    print("Stage 4 Training Complete!")
-    print('\n')
-    state = torch.load(checkpoint_dir)
-    model.load_state_dict(state['model'])
+    run_stage(tag, model, geo_params + field_params, optimizer, scheduler, step_fn, loaders[0],
+              lambda: validate(model, loaders[1], x_cell), 'L1', cfg['epochs'], config, writer, checkpoint, x_cell,
+              min_epoch=min_epoch)
+    if c is not None:
+        c.ramp = 1.0
 
 # ======================================================================================
 # Master
 # ======================================================================================
 
-def train_NC1DST(model_cfg = Path(__file__).parent.parent / 'configs' / 'model_config.yaml',
-                 train_cfg = Path(__file__).parent.parent / 'configs' / 'train_config.yaml',
-                 log_dir = Path(__file__).parent.parent / 'logs',
-                 device='cuda' if torch.cuda.is_available() else 'cpu',
-                 baseline = False):
+def build(model_cfg, device):
+    '''The model from the model config. Its CNNs take 6 channels: rho, u, v, p, log10 nu1, log10 nu2.'''
+    return NeuralChart2D(model_cfg).to(device)
 
-        print(f'Using {device}\n')
+def count_parameters(model):
+    '''Total, and per module: the two CNNs and the INR parts. Printed by the train loop (PLAN.md D3-D6).'''
+    n = lambda m: sum(p.numel() for p in m.parameters()) if m is not None else 0
+    out = {'total': n(model), 'field_cnn': n(model.FieldNet.features)}
+    out['field_inr'] = n(model.FieldNet) - out['field_cnn']
+    if model.LevelSetsNet is not None:
+        out['geo_cnn'] = n(model.LevelSetsNet.features)
+        out['geo_inr'] = n(model.LevelSetsNet) - out['geo_cnn']
+    return out
 
-        with open(model_cfg, 'r') as file:
-            model_cfg = yaml.safe_load(file)
-        with open(train_cfg, 'r') as file:
-            train_cfg = yaml.safe_load(file)
+def train_bubble(model_cfg, train_cfg, log_dir=ROOT / 'logs',
+                 device='cuda' if torch.cuda.is_available() else 'cpu', max_cases=None, epochs=None):
+    '''max_cases, epochs: overrides for a quick run (cases per split; epochs of every stage).'''
+    print(f'Using {device}\n')
+    with open(model_cfg) as f:
+        model_cfg = yaml.safe_load(f)
+    with open(train_cfg) as f:
+        train_cfg = yaml.safe_load(f)
+    train_cfg['misc']['device'] = device
+    if epochs is not None:
+        for s in ('geometry', 'field', 'finetune'):
+            if s in train_cfg:
+                train_cfg[s]['epochs'] = epochs
+        train_cfg['misc']['val_every'] = epochs
+    baseline = model_cfg['architecture']['ablation']['geometry'] == 'none'
 
-        savepth = os.path.join(train_cfg['path']['save_path'], model_cfg['name'])
-        checkpth = os.path.join(savepth, 'checkpoint')
-        os.makedirs(log_dir, exist_ok=True)      # not dirname: a bare name like 'logs' gives '' and makedirs('') raises
-        os.makedirs(checkpth, exist_ok=True)     # also creates save_path and savepth
+    savepth = os.path.join(train_cfg['path']['save_path'], model_cfg['name'])
+    checkpth = os.path.join(savepth, 'checkpoint')
+    os.makedirs(checkpth, exist_ok=True)
 
-        #data: one-step pairs for stages 1-3, R-step windows and full val rollouts for stage 4
-        path, t0 = train_cfg['path']['data_path'], train_cfg['data']['t0']
-        B_train = train_cfg['split']['train']['batch_size']
-        B_val = train_cfg['split']['validate']['batch_size']
+    # data: one-step pairs; validation on every val_stride-th pair, every cell
+    shape, ext, _ = domain(model_cfg)
+    d, sp = train_cfg['data'], train_cfg['split']
+    max_cases = max_cases or d.get('max_cases')
+    kw = dict(path=train_cfg['path']['data_path'], shape=shape, ext=ext, t0=d.get('t0', 0.0), max_cases=max_cases)
+    train_ds = PairDataset(split='train', **kw)
+    val_ds = PairDataset(split='val', stride=d.get('val_stride', 1), **kw)
+    print(f'train: {train_ds.C} cases, {len(train_ds)} pairs; val: {val_ds.C} cases, {len(val_ds)} pairs')
+    loaders = (DataLoader(train_ds, batch_size=sp['train']['batch_size'], shuffle=True, drop_last=True),
+               DataLoader(val_ds, batch_size=sp['validate']['batch_size']))
+    x_cell = train_ds.xy_cell.to(device)
 
-        train_ds, val_ds, ___,___ = load_splits(path, cls=RolloutDataset, t0=t0)
-        train_loader = DataLoader(train_ds, batch_size=B_train, shuffle=True)
-        val_loader = DataLoader(val_ds, batch_size=B_val)
-        # stage 4 is cut: rollout loaders off
-        # rollout_loaders = [DataLoader(RolloutDataset(path, 'train', R=R, t0=t0), batch_size=B_train, shuffle=True)
-        #                    for R in train_cfg['rollout']['R']]
-        # val_rollout = DataLoader(RolloutDataset(path, 'val', R=None, t0=t0), batch_size=B_val)
-        x_cell = train_ds.x_centers.to(device)
+    model = build(model_cfg, device)
+    for k, v in train_ds.constants.items():                   # the model's SI constants must match the file's
+        c = model_cfg['physics'].get('constants', {}).get(k)
+        assert c is None or abs(c - v) < 1e-6 * abs(v), f'physics.constants.{k} = {c}, file has {v}'
+    mean, std = train_ds.stats()                              # buffers: every checkpoint keeps them
+    model.w_mean.copy_(mean.view_as(model.w_mean))
+    model.w_std.copy_(std.view_as(model.w_std))
+    print('input mean ' + ', '.join(f'{v:.4g}' for v in mean) + '\ninput std  ' + ', '.join(f'{v:.4g}' for v in std))
+    print('parameters: ' + ', '.join(f'{k} {v:,}' for k, v in count_parameters(model).items()) + '\n')
 
-        #initialize model
-        model = NeuralChart1DST(config = model_cfg,
-                                N_input = model_cfg['architecture']['coordinate_input']
-                                ).to(device)
-        # LOCAL FIELDS: no encoder. Per-variable stats over the training split, used by both CNNs; buffers, so
-        # every checkpoint keeps them
-        model.w_mean.copy_(train_ds.W.mean((0, 1, 2)).view_as(model.w_mean))
-        model.w_std.copy_(train_ds.W.std((0, 1, 2)).view_as(model.w_std))
+    writer = SummaryWriter(os.path.join(log_dir, model_cfg['name']))
+    args = (model, loaders, x_cell, writer, train_cfg)
+    ck = lambda name: os.path.join(checkpth, name)
 
-        writer = SummaryWriter(os.path.join(log_dir, model_cfg['name']))
+    if not baseline:
+        train_geometry(*args, ck('stage1.pt'))
+    train_field(*args, ck('stage2.pt'))
+    finetune(*args, ck('stage3.pt'))
+    writer.close()
 
-        if not baseline:
-            train_geometry(model = model,
-                        train_loader = train_loader, val_loader = val_loader,
-                        x_cell = x_cell, writer = writer,
-                        config = train_cfg,
-                        checkpoint_dir = os.path.join(checkpth, 'stage1.pt'))
-        train_field(model = model,
-                       train_loader = train_loader, val_loader = val_loader,
-                       x_cell = x_cell, writer = writer,
-                       config = train_cfg,
-                       checkpoint_dir = os.path.join(checkpth, 'stage2.pt'))
-        # no geometry refit: nothing is shared between the geometry and the fields, so stage 2 cannot move the geometry
-        finetune(model = model,
-                       train_loader = train_loader, val_loader = val_loader,
-                       x_cell = x_cell, writer = writer,
-                       config = train_cfg,
-                       checkpoint_dir = os.path.join(checkpth, 'stage3.pt'))
-        # stage 4 (rollout) is cut
-        # train_rollout(model = model,
-        #                train_loaders = rollout_loaders, val_loader = val_rollout,
-        #                x_cell = x_cell, writer = writer,
-        #                config = train_cfg,
-        #                checkpoint_dir = os.path.join(checkpth, 'stage4.pt'))
-
-        writer.close()
-
-        torch.save({'model': model.state_dict()},
-                   f=os.path.join(savepth, f'trained_model.pt'))
-        return model
+    torch.save({'model': model.state_dict()}, os.path.join(savepth, 'trained_model.pt'))
+    return model
 
 if __name__ == '__main__':
-    train_NC1DST(model_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'model_one' / 'model_config.yaml',
-                 train_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'model_one' / 'train_config.yaml')
-
-    # train_NC1DST(model_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'baseline_one' / 'model_config.yaml',
-    #              train_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'baseline_one' / 'train_config.yaml',
-    #              baseline=True)
-
-    # train_NC1DST(model_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'model_one_free' / 'model_config.yaml',
-    #              train_cfg = Path(__file__).parent.parent / 'configs' / 'models_cfg' / 'model_one_free' / 'train_config.yaml')
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--cfg', default='free', help='folder under configs/models_cfg/ (free | main | baseline)')
+    ap.add_argument('--max_cases', type=int, default=None, help='quick run: only the first N cases of each split')
+    ap.add_argument('--epochs', type=int, default=None, help='quick run: epochs of every stage')
+    a = ap.parse_args()
+    cfg_dir = ROOT / 'configs' / 'models_cfg' / a.cfg
+    train_bubble(cfg_dir / 'model_config.yaml', cfg_dir / 'train_config.yaml', max_cases=a.max_cases, epochs=a.epochs)

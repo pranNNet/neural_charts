@@ -1,91 +1,130 @@
 '''
-Profile animation: rho, v, p against x over the rollout (t0 = 0.02 to 0.24) for every arm with a checkpoint
-(full, free-jump, one-region), over the FV data (dots) and the exact solution. The axes turn grey in the
-held-out time band (t > 0.16).
+2D field animations of the rising bubble, one per model: the model's fields (bottom row) under the reference
+(top row), over t = 0 to 3 s. Columns: alpha (from rho, the same for every arm and exact for the data), u, v, and
+p + rho_l g y - p_offset (p_rgh in the liquid, so the hydrostatic ramp drops out). The reference's alpha = 0.5
+contour is drawn on the model's alpha map. Colour scales are fixed per column from the reference over the whole
+run, so a model that drifts saturates instead of rescaling the reference.
 
-    python -m evaluation.animate                      (from the repo root: mid-r case of test_id and test_ood)
-    python -m evaluation.animate --split test_ood --case 3
-    python -m evaluation.animate --t_end 0.32         (roll out past the data; exact only after t = 0.24)
+    python -m evaluation.animate --model main                    (median-nu1 case of test_id and test_ood, rollout)
+    python -m evaluation.animate --model main free baseline      (one animation per model)
+    python -m evaluation.animate                                 (every model with a checkpoint)
+    python -m evaluation.animate --model free --split val --sim 17
+    python -m evaluation.animate --model main --split test_ood --all
+    python -m evaluation.animate --model main --mode onestep     (each frame predicted from the reference one step back)
 
-Past the last snapshot (0.24) there is no FV data: the models keep stepping on their own output and are drawn
-against the exact solution (point values). For the strongest cases the waves reach x = 0 or 1 near t = 0.34; the
-exact solution is for an infinite domain, so stop before that.
-
-Output: results/diagnostics/profiles_<split>_<case>.mp4 (needs ffmpeg).
+Rollout: from the reference at t = 0, each step fed the model's own output (60 steps).
+Output: results/evaluation/animations/<model>_<split>_<sim>_<mode>.mp4 (needs ffmpeg; falls back to a .gif).
 '''
 
 import argparse
+from pathlib import Path
 
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib import animation
 
 import evaluation.helper as H
-from evaluation.helper import ( COLORS, SPLITS, T_TRAIN, T_END, XC, VARS, Split, available_models, rollout,
-                               exact_profile)
 
-def animate(models, sp, c, fps=12, t_end=T_END):
-    '''rho, v, p against x over the rollout of case c to t_end: every arm, the FV data (dots, while it lasts) and
-    the exact solution. The axes turn grey in the held-out time band.'''
-    t = sp.t[sp.n0:]
-    W_fv, W_ex = sp.W[c, sp.n0:], sp.W_ex[c, sp.n0:]
-    dt = t[-1] - t[-2]
-    extra = max(0, int(round((t_end - t[-1]) / dt)))                       # steps past the data
-    if extra:
-        t_more = t[-1] + dt * np.arange(1, extra + 1)
-        t = np.concatenate([t, t_more])
-        W_fv = np.concatenate([W_fv, np.full((extra,) + W_fv.shape[1:], np.nan)])
-        W_ex = np.concatenate([W_ex, np.stack([exact_profile(sp.r[c], tt) for tt in t_more])])
-    arms = {a: np.concatenate([W_fv[:1], rollout(m, sp, cases=[c], n_steps=len(t) - 1)['W'][0]])
-            for a, m in models.items()}                                    # t0: the shared input
+COLS = (('alpha', 'gas fraction α'), ('u', 'u (m/s)'), ('v', 'v (m/s)'), ('pd', 'p + ρ_l g y − p_off (Pa)'))
 
-    fig, axes = plt.subplots(3, 1, figsize=(8, 8), sharex=True)
-    lines = []
-    for row, (ax, var) in enumerate(zip(axes, VARS)):
-        lines.append((ax.plot(XC, W_fv[0, :, row], '.', ms=2, color=COLORS['FV'], label='FV')[0], W_fv, row))
-        lines.append((ax.plot(XC, W_ex[0, :, row], 'k-', lw=0.8, label='exact')[0], W_ex, row))
-        for a, W in arms.items():
-            lines.append((ax.plot(XC, W[0, :, row], color=COLORS[a], lw=1.2, label=a)[0], W, row))
-        lo, hi = W_ex[..., row].min(), W_ex[..., row].max()
-        pad = 0.25 * max(hi - lo, 0.1 * abs(hi))
-        ax.set_ylim(lo - pad, hi + pad)
-        ax.set_ylabel(var)
-    axes[-1].set_xlabel('x')
-    axes[0].legend(fontsize=8, loc='upper right', ncol=2)
+def fields(data, W):
+    '''The plotted fields [S, Nx, Ny] of a state sequence W [S, Nx, Ny, 4].'''
+    return {'alpha': data.alpha_from_rho(W[..., 0]), 'u': W[..., 1], 'v': W[..., 2], 'pd': data.p_dyn(W[..., 3])}
+
+def scale(var, ref):
+    '''(cmap, vmin, vmax) from the reference over every frame.'''
+    if var == 'alpha':
+        return 'Blues', 0.0, 1.0
+    if var in ('u', 'v'):
+        m = float(np.nanpercentile(np.abs(ref), 99.5)) or 1e-3
+        return 'RdBu_r', -m, m
+    lo, hi = (float(q) for q in np.nanpercentile(ref, [0.5, 99.5]))
+    return 'viridis', lo, hi if hi > lo else lo + 1.0
+
+def save(anim, path, fps):
+    try:
+        anim.save(path, writer=animation.FFMpegWriter(fps=fps), dpi=110)
+    except (FileNotFoundError, RuntimeError):
+        path = path.with_suffix('.gif')
+        anim.save(path, writer=animation.PillowWriter(fps=fps), dpi=80)
+    print(f'saved {path}')
+
+def predict_case(model, data, case, mode):
+    W = (H.rollout if mode == 'rollout' else H.onestep)(model, data, case)[0]
+    bad = ~np.isfinite(W).all((1, 2, 3))
+    if bad.any():
+        n = int(np.argmax(bad))
+        print(f'  non-finite from snapshot {n} (t = {data.t[n]:.2f} s) on; those cells show blank')
+    return W
+
+def animate_model(arm, W_model, data, case, mode='rollout', fps=8, out=None):
+    out = Path(out or H.OUT / 'animations')
+    out.mkdir(parents=True, exist_ok=True)
+    ref, mod = fields(data, case['W']), fields(data, W_model)
+    ext = (data.x[0] - data.dx / 2, data.x[-1] + data.dx / 2, data.y[0] - data.dx / 2, data.y[-1] + data.dx / 2)
+    X, Y = np.meshgrid(data.x, data.y, indexing='ij')
+
+    fig, axes = plt.subplots(2, len(COLS), figsize=(2.9 * len(COLS), 10.5), squeeze=False)
+    ims = []
+    for c, (var, label) in enumerate(COLS):
+        cmap, lo, hi = scale(var, ref[var])
+        for r, (F, who) in enumerate(((ref, 'reference (VOF)'), (mod, H.LABELS[arm]))):
+            ax = axes[r, c]
+            im = ax.imshow(F[var][0].T, origin='lower', extent=ext, cmap=cmap, vmin=lo, vmax=hi, interpolation='nearest')
+            ims.append((im, F[var]))
+            ax.set_xticks([]); ax.set_yticks([])
+            if c == 0:
+                ax.set_ylabel(who, fontsize=10)
+        fig.colorbar(im, ax=axes[:, c].tolist(), orientation='horizontal', fraction=0.035, pad=0.02, label=label)
     title = fig.suptitle('')
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    contour = {}
+    tb, lv = case['t_breakup'], case['logvis']
 
     def frame(j):
-        for line, W, row in lines:
-            line.set_ydata(W[j, :, row])
-        out = t[j] > T_TRAIN + 1e-9
-        for ax in axes:
-            ax.set_facecolor('0.93' if out else 'white')
-        note = '  (past the data: exact only)' if t[j] > T_END + 1e-9 else '  (held-out time band)' if out else ''
-        title.set_text(f'{sp.name}, r = {sp.r[c]:.2f}, t = {t[j]:.3f}' + note)
-        return [l for l, _, _ in lines] + [title]
+        for im, F in ims:
+            im.set_data(F[j].T)
+        if contour.get('c') is not None:
+            contour['c'].remove()
+        a = ref['alpha'][j]
+        contour['c'] = (axes[1, 0].contour(X, Y, a, levels=[0.5], colors='C3', linewidths=0.9)
+                        if a.min() < 0.5 < a.max() else None)
+        post = tb >= 0 and j >= tb
+        title.set_text(f'{H.LABELS[arm]}, {case["split"]} sim {case["sim"]:03d}: log10 ν1 = {lv[0]:.2f}, '
+                       f'log10 ν2 = {lv[1]:.2f}\nt = {data.t[j]:.2f} s ({mode})' + ('   after breakup' if post else '')
+                       + '      red: reference α = 0.5')
+        return [im for im, _ in ims] + [title]
 
-    anim = animation.FuncAnimation(fig, frame, frames=len(t))
-    H.OUT.mkdir(parents=True, exist_ok=True)
-    path = H.OUT / f'profiles_{sp.name}_{c}' + (f'_t{t_end:g}' if t_end > T_END + 1e-9 else '') + '.mp4'
-    anim.save(path, writer=animation.FFMpegWriter(fps=fps), dpi=120)
+    anim = animation.FuncAnimation(fig, frame, frames=len(data.t), blit=False)
+    save(anim, out / f'{arm}_{case["split"]}_{case["sim"]:03d}_{mode}.mp4', fps)
     plt.close(fig)
-    print(f'saved {path}')
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--split', choices=SPLITS, help='default: both')
-    ap.add_argument('--case', type=int, help='case index in the split (default: mid r)')
-    ap.add_argument('--fps', type=int, default=12)
-    ap.add_argument('--t_end', type=float, default=T_END, help='roll out to this time (past 0.24: exact only)')
-    args = ap.parse_args()
+    ap.add_argument('--model', nargs='*', choices=list(H.ARMS), help='one animation per model (default: every '
+                    'model with a checkpoint)')
+    ap.add_argument('--split', choices=H.SPLITS + ('train',), help='default: test_id and test_ood')
+    ap.add_argument('--sim', type=int, nargs='*', help='simulation ids (default: the median-nu1 case of each split)')
+    ap.add_argument('--all', action='store_true', help='every case of the split')
+    ap.add_argument('--mode', choices=('rollout', 'onestep'), default='rollout')
+    ap.add_argument('--fps', type=int, default=8)
+    ap.add_argument('--data', default=str(H.DATA))
+    ap.add_argument('--runs', default=str(H.RUNS), help='folder with <name>/trained_model.pt')
+    ap.add_argument('--out', help='default results/evaluation/animations')
+    a = ap.parse_args()
 
-    models = available_models()
-    if not models:
-        return
-    for name in ([args.split] if args.split else SPLITS):
-        sp = Split(name)
-        animate(models, sp, sp.mid_case() if args.case is None else args.case, args.fps, args.t_end)
+    data = H.Data(a.data)
+    jobs = [(split, sim) for split in ([a.split] if a.split else ['test_id', 'test_ood'])
+            if data.splits.get(split) for sim in (data.splits[split] if a.all else a.sim or [data.mid_case(split)])]
+    for arm in a.model or list(H.ARMS):          # one model in memory at a time
+        models = H.available_models([arm], a.runs)
+        if not models:
+            continue
+        for split, sim in jobs:
+            print(f'{arm}: {split} sim {sim:03d} ({a.mode})', flush=True)
+            case = {**data.case(sim), 'split': split}
+            animate_model(arm, predict_case(models[arm], data, case, a.mode), data, case, a.mode, a.fps, a.out)
 
 if __name__ == '__main__':
     main()

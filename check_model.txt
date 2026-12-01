@@ -1,0 +1,21 @@
+domain   grid [128, 256], ext [1.0, 2.0]; bilinear read of a linear field: max err 9.5e-07; cell_offset 0 at centres (max 0.0e+00), 0.5 at faces
+features field    CNN: [2, 6, 128, 256] -> (2, 32, 128, 256); a one-cell change moves the features within +-12 cells, nowhere else
+features geometry CNN: [2, 6, 128, 256] -> (2, 32, 128, 256); a one-cell change moves the features within +-8 cells, nowhere else
+features shift by (5, -7) cells: fields and phi shift with it (rel. err 1.5e-07, 2.4e-07)
+params   free 500,994 (geometry CNN 81,728, field CNN 276,272); baseline 501,116 (+0.02%)
+kappa    circle R = 0.5 x~, psi = 10 (R - r): kappa R = 1 to 2.4e-07
+kappa    circle R = 0.2 x~, psi = exp(-r^2) - exp(-R^2): kappa R = 1 to 3.6e-07
+bspline  linear field: max err 1.4e-06; kappa R on a gridded circle (R = 32 cells): bspline within 2.3e-04 of 1, bilinear within 1.00
+phase    zero          gas zone at the foot: v = v_l, p_g - p_l =   0.000 (target   0.000); liquid and rho untouched, both sides
+phase    sigma_kappa   gas zone at the foot: v = v_l, p_g - p_l =   7.840 (target   7.840); liquid and rho untouched, both sides
+phase    normal_stress gas zone at the foot: v = v_l, p_g - p_l =  10.635 (target  10.634); liquid and rho untouched, both sides
+cut      area fraction vs supersampled lines: max err 0.0025 (grid 200 x 200)
+model    learned phi on (scale 1e-3): grads finite, geometry CNN |grad| 1.07e+00, INR 3.31e-01; normal vs radial median err 1.6e-04, max 8.1e-04 (untrained, not asserted)
+model    free arm, exact circle: W (16448, 4), grads finite; 4828 band points; normal vs radial max err 3.5e-07
+cut      456 cut cells: |gas fraction - exact| mean 0.0013, max 0.0062 (a hard blend: mean 0.205); rho error there would be 1.3 vs 205 kg/m3
+model    constrained arm, zero         : 4824 constrained points, dp median   0.00 Pa
+model    constrained arm, sigma_kappa  : 4824 constrained points, dp median   7.84 Pa, kappa median 4.000 /m (1/R = 4)
+model    constrained arm, normal_stress: 4824 constrained points, dp median   6.43 Pa, kappa median 4.000 /m (1/R = 4)
+model    main config (bspline read, learned phi on): grads finite, kappa median 3.998 /m (1/R = 4; untrained, not asserted)
+model    constrained arm runs under no_grad; one-region arm runs (W (16448, 4))
+all checks passed

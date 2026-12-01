@@ -232,6 +232,7 @@ slurm
 logs
 diagnostics
 diagnostics_nah
+tests
 
 diag_animate.py
 diag_errors.py

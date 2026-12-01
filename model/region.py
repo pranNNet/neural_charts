@@ -9,7 +9,7 @@ from model.features import FeatureCNN
 
 class RegionEmbedding(nn.Module):
     '''
-    Region id -> e_k [8]. Table [K, 8] = 40 parameters for K = 5.
+    Region id -> e_k [dim]. Table [K, dim]: K = 2 (liquid, gas) for the bubble, K = 1 in the one-region baseline.
     '''
 
     def __init__(self, N_regions: int = 5,
@@ -63,18 +63,19 @@ class FiLMLayer(nn.Module):
 
 class FieldNet(nn.Module):
     '''
-    Local shared bases (LOCAL FIELDS). A FieldFeatureCNN on the standardized W(t_n) gives g_grid [B, C_f, N]
-    once per step; g(x) is g_grid read at x (sample_grid). Then, as before but with local inputs:
+    Local shared bases (LOCAL FIELDS). A FieldFeatureCNN on the standardized W(t_n) gives g_grid [B, C_f, Nx, Ny]
+    once per step; g(x) is g_grid read at x (sample_grid, bilinear). Then, as before but with local inputs:
         trunk  delta(x) -> FiLM layers conditioned on g(x) -> N_bases functions b_mc per output
         coeff  [g(x); e_k] -> a_kmc per region k
         W_kc(x) = sum_m a_kmc * b_mc(x)
-    delta = (x - nearest cell centre) / dx in [-0.5, 0.5]: relative position, which matters only at off-grid reads
-    (the pins). No x~, no Fourier features, no latent.
+    delta = (x - nearest cell centre) / dx in [-0.5, 0.5]^2, per axis (cell_offset in neural_chart.py): relative
+    position, which matters only at off-grid reads (the jump layer's reads). No x~, no Fourier features, no latent.
+    N_channels: CNN input channels (6 for the bubble), N_out: outputs (4: rho, u, v, p), N_in = 2 (delta).
     '''
 
     def __init__(self, N_channels, N_regions, N_e_field,
-                 hidden_layers, N_out = 3, N_bases = 16, N_in = 1,
-                 conv_channels = [64, 64, 64, 64], N_feat = 32, kernel = 7):
+                 hidden_layers, N_out = 4, N_bases = 16, N_in = 2,
+                 conv_channels = [48, 48, 48, 48, 48], N_feat = 32, kernel = 5):
         super().__init__()
 
         self.N_out, self.N_bases = N_out, N_bases
@@ -96,11 +97,11 @@ class FieldNet(nn.Module):
             self.coeff[-1].bias.fill_(1 / N_bases)       # ⚑ each region starts near the mean of the bases
 
     def feat_grid(self, W_std):
-        """Standardized W_grid [B, C, N] -> g_grid [B, C_f, N]. Once per step."""
+        """Standardized input [B, C, Nx, Ny] -> g_grid [B, C_f, Nx, Ny]. Once per step."""
         return self.features(W_std)
 
     def forward(self, delta, g, return_parts=False):
-        """delta [N, 1] offset from the nearest cell centre in cells, g [N, C_f] local features -> [N, K, F].
+        """delta [N, 2] offset from the nearest cell centre in cells, g [N, C_f] local features -> [N, K, F].
         return_parts (evaluation hook, no parameters): also return the coefficients a [N, K, M, F] and the
         bases b [N, M, F]."""
         x = delta

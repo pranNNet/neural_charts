@@ -1,160 +1,67 @@
-# Training preprocessing
+# Rising-bubble preprocessing
 
-This folder turns the **raw simulation file** into the **training file**. It runs no simulations. It only reads the raw file, keeps part of it, and adds three things derived from it: jump flags, cell classes and the exact solution.
+This folder turns the downloaded **xc7ts/rising_bubble** files (one HDF5 per case) into one **training file** with the same layout as `preprocessing_riemann2d`, so `neural-chart-2d/train/dataset.py` needs only small changes (section 4). It runs no simulations.
 
 ```
-euler1d-data/data/step1_sod_pr_raw.h5  ──►  python -m preprocessing.build_dataset  ──►  preprocessing/data/step1_sod_pr.h5
-        (input: raw)                               (this folder)                         (output: training file)
+data/raw/bubble_*.hdf5 + train_val_test.json  ──►  python -m preprocessing.build_dataset  ──►  data/rising_bubble.h5
 ```
-
----
 
 ## 1. Running it
 
-From `/mnt/project-files`:
+All commands run from `neural-chart-2d-multiphase/`. Every setting is in `configs/preprocessing_config.yaml` (the default `--config`; its paths are relative to that file).
 
-```
-python -m preprocessing.build_dataset                                   # paths and settings from preprocessing_config.yaml
-python -m preprocessing.build_dataset --raw <raw.h5> --out <train.h5>   # other input and output files
-python -m preprocessing.build_dataset --config <other.yaml>             # other settings
-```
-
-The settings live in `preprocessing_config.yaml`: the input and output paths (relative to the YAML file), the number of worker processes (`workers`, null = all cores), `T_train`, and the thresholds for the jump flags and the classes. A copy of the YAML is saved inside the output file. The full set of 104 cases should take under a minute on 4 cores (each case takes about 1 s).
+1. **Download** (about 5 GB, 153 files): `huggingface-cli download xc7ts/rising_bubble --repo-type dataset --local-dir data/raw`. Hugging Face is blocked from the Claude environment, so this step runs on your machine or cluster.
+2. **Inspect one file first**: `python -m preprocessing.inspect_raw` (or pass a path). The dataset card gives the keys but not the shapes, the axis order or the channel names, and `normalization.json` lists 6 channels where the card says 4. The inspect step prints the keys and shapes, each channel's name, unit and range, how the layout was resolved, which phase α = 1 marks, whether p includes the hydrostatic part, and the wall velocities. If a field name isn't matched, put its index under `channels:` in the config.
+3. **Build**: `python -m preprocessing.build_dataset` (`--max_cases 3` for a quick run on 3 cases per split). Memory: about 0.3 GB per worker (`workers: 2` by default, `1` runs without subprocesses), and at most `workers` finished cases wait in memory for writing.
+4. **Synthetic check** (no download needed): `python -m tests.check_preprocessing`. It writes fake files in three different layouts and checks that all three give the same training file.
 
 | File | What it does |
 |---|---|
-| `preprocessing_config.yaml` | All the settings. |
-| `build_dataset.py` | Reads each case from the raw file, runs the steps in §2, writes the training file and prints a check for each case. |
-| `jump_flags.py` | Finds the cell faces where the data jumps (§2, step 3). |
-| `classes.py` | Labels each cell with where its gas came from and whether it was shocked (§2, step 4). |
-| `exact.py` | Computes the exact solution as cell averages (§2, step 5). |
-| `__init__.py` | Lets the package use two things from `euler1d-data/`: the conservative-to-primitive conversion and the exact Riemann solver. This is the only link between the two folders. |
-
----
+| `raw.py` | Reads one raw file. Finds the time and channel axes, which spatial axis is x (from `xy`) and each field by name, and returns [T, X, Y] arrays with both axes ascending. |
+| `labels.py` | Jump flags at the α = 0.5 crossings, region classes, the α orientation test, and the per-case checks. |
+| `build_dataset.py` | Splits, the steps in section 2, writing the file, and a printed check per case. |
+| `inspect_raw.py` | The look inside one raw file (step 2). |
 
 ## 2. What it does to the raw data
 
-The raw file stores, for each of the 104 cases, the solution at **every solver step**: `U_fv_steps` [S+1, 512, 3], conservative variables (ρ, ρv, E), with S between about 2,500 and 5,300 depending on the case. For each case, preprocessing does five things:
+**The raw files** (from inspecting `bubble_000`): `snapshots` [61, 256, 128, 4] float32, laid out as [t, y, x, channel]; `xy` [256, 128, 2]; channels `alpha.phase1` (dimensionless), `p_rgh` (Pa), `U` and `V` (m/s); `logvis` [2]; `time` 0 to 3 s, every 0.05 s.
 
-1. **Keeps 121 snapshots.** It keeps only the steps at t = 0, 0.002, …, 0.24, using the raw file's `store_idx`. These are actual solver steps, not interpolated. [S+1, 512, 3] becomes [121, 512, 3].
-2. **Converts to primitives.** (ρ, ρv, E) becomes (ρ, v, p), with v = ρv/ρ and p = (γ − 1)(E − ½ρv²). The result is `W_fv` [121, 512, 3]. The values are **not** rescaled, normalized or smoothed: the data is already dimensionless, so the fields are used exactly as the solver produced them. The only change is that they are stored as float32.
-3. **Computes jump flags.** On each snapshot it looks at each of the 511 faces between neighbouring cells and measures the jump across it:
-   - g_p = |Δp| / min(p) and g_ρ = |Δρ| / min(ρ) on the two sides, and g_v = Δv / (mean sound speed), which is negative when the flow is compressed.
-   - A face is a **shock face** if g_p > 0.02 and g_v < −0.005 (a pressure jump with compression).
-   - A face is a **contact face** if g_ρ > 0.02 and g_p < 0.005 (a density jump at nearly constant pressure).
-   - The solver smears each jump over a few cells, so a jump shows up as a run of adjacent faces. Only **the face with the largest jump in each run** is flagged, so one jump gives exactly one flag.
-   - The rarefaction fan is smooth, so it is never flagged.
-   - Snapshots with **t < 0.02** are set to −1 ("ignore"), because the waves are still too close together there to separate. This covers t = 0 to 0.018, the first 10 snapshots.
+1. **Layout.** The time axis of `snapshots` is the one with length len(`time`), and the channel axis the one with length len(`channel_names`). Which of the other two axes is x comes from `xy`: the code accepts [A, B, 2], [2, A, B], [B, A, 2] or a flat [A·B, 2] in either order. A descending axis is flipped. The output is `W[n, i, j]` at x = `grid/x[i]`, y = `grid/y[j]`, so X = 128 and Y = 256, and Lx = 1 and Ly = 2 are stored as attributes.
+2. **Fields by name.** α, p, u and v are matched against the alias lists in the config, case-insensitively. A missing or ambiguous match stops the build with the list of channel names.
+3. **Snapshots.** Times up to `t_end` = 3 s are kept. Every case must then have the same times, spaced `dt` = 0.05 s apart. A file with extra snapshots is cut to the common length and noted (`bubble_900` is 12 KB larger than the others, which may be why).
+4. **Gas fraction.** α is clipped to [0, 1] (the raw range is −4e−10 to 1.0000036). With `alpha_is_gas: auto`, the t = 0 mean of α decides which phase it marks: the bubble covers π·0.25²/2 ≈ 9.8% of the domain. The stored `alpha` is always the **gas** fraction.
+5. **Primitives** W = (ρ, u, v, p + `p_offset`), float32, [T, X, Y, 4]:
+   - ρ = α_gas·ρ_gas + (1 − α_gas)·ρ_liq, with ρ_liq = 1000 and ρ_gas = 1, so W[..., 0] is ρ as in the Riemann file. Since α is a cell average and ρ is linear in α, this ρ is the exact cell-average density.
+   - p: the files store **p_rgh** (channel `p_rgh`), which jumps by about (ρ_liq − ρ_gas)·g·y across the interface. It is converted to the real pressure p = p_rgh − ρ·g·(y − h_ref), with h_ref = 0 as in interFoam and ρ from α. That p is continuous across the interface up to σκ (about 8 Pa), which is what a [p] = 0 or [p] = σκ jump rule needs. `pressure: auto` decides from the channel name. Then `p_offset` = 4000 Pa is added so p stays positive for the softplus head (p reaches about −3100). The build stops if any value is ≤ 0. `inspect_raw` prints the dp/dy slope in the liquid before and after the conversion: it should be about 0 before and about 1 after.
+   - u and v are as stored, in m/s. Nothing is rescaled.
+6. **Jump flags** along x and y: 1 on the faces whose two cells lie on different sides of α_gas = 0.5, else 0. A crossing face is unique per crossing along a grid line, so no band thinning is needed. Snapshots with t < `t_min` get −1 (none by default).
+7. **Classes:** 1 gas (α_gas ≥ 0.5), 0 liquid. A cell gets −1 if it lies within `flag_margin` = 2 cells of a flagged face along x or y (the smeared VOF band), or if its snapshot is flagged −1. Satellite bubbles after a breakup stay class 1, which gives one gas region with K = 2.
+8. **Splits.** train, val and test start from `train_val_test.json` (102 / 26 / 25). The provided test set is a sweep inside the training range, so it only tests interpolation. An OOD band is carved out on top of it: by default, the top 15% of log₁₀ ν₁ over train + val. Every case in that band goes to `test_ood`, test cases included. The rest of test becomes `test_id`. You can change the parameter, the side, the quantile or a fixed edge in the config.
 
-   The result is `jump_flags` [121, 511]. In every snapshot that is used you expect exactly **2 flags**, one at the contact and one at the shock.
-4. **Labels each cell with a class.** The class says where the cell's gas started and whether a shock has passed through it: **class = 2 × origin + shocked**, with origin 0 = left gas and 1 = right gas.
-
-   | Class | Name | In Sod |
-   |---|---|---|
-   | 0 | `left` | left state, fan and star-left |
-   | 1 | `left_shocked` | never occurs (no left-moving shock) |
-   | 2 | `right` | right state |
-   | 3 | `right_shocked` | star-right, between the contact and the shock |
-
-   - **Origin** comes from the entropy s = ln(p / ρ^γ). Gas keeps its entropy as it moves, except through a shock, where it rises. Each origin has an initial level, s_L and s_R, computed from the case's `left` and `right` states. A cell's origin is the highest level with s_q ≤ s_cell + 0.02.
-   - **Shocked** means s_cell exceeds that level by more than 0.02, **or** the cell's pressure is more than 2% above its gas's initial pressure. The pressure test is needed because a weak shock barely raises the entropy: by 0.0005 at r = 2, far below any usable tolerance. In a Riemann problem, only a shock compresses gas, so a pressure rise means a shock.
-   - **−1 (ignore)** marks the cells where the answer is unclear: a cell within 0.02 of two levels or below every level, a cell within 3 cells of a flagged face, or any cell on a snapshot with t < 0.02 (the same snapshots the flags ignore). The margin matters at the contact, where the solver smears s smoothly from s_L to s_R; without it, those cells would read as "left gas, shocked".
-
-   The result is `classes` [121, 512]. On every used snapshot you expect classes 0, 2 and 3, never 1, with about 2% of the cells set to −1 (the 6 margin cells around each of the 2 fronts).
-5. **Computes the exact solution.** From the case's left and right states it solves the Riemann problem exactly and averages the exact solution over each cell. The result is `U_exact` [121, 512, 3], in conservative variables, for **evaluation only**. It is never used for training.
-
-The grid, the splits and every attribute are copied from the raw file unchanged.
-
-**What is dropped:** all the in-between solver steps, `t_steps`, `store_idx` and the conservative FV fields. If you need any of them, they are still in the raw file.
-
-**The check it prints.** For each case it prints:
-- the fewest and most flags on any used snapshot (expect 2 and 2);
-- the largest distance, in cells, between a flagged face and the exact contact or shock;
-- the sets of classes that appear on the used snapshots (expect only `[0, 2, 3]`);
-- the fraction of cells set to −1 on the used snapshots (expect below 0.03).
-
-On r = 2, 10, 13 and 16, every snapshot has exactly 2 flags, all within 0.72 cells of the exact front. Every snapshot has classes {0, 2, 3}, and 2.3% of cells are −1. The classes match the exact solution on 100% of the labelled cells.
-
----
+**The check it prints**, per case: split, log₁₀ ν₁ and log₁₀ ν₂, the number of gas components of at least `min_bubble_cells` = 4 cells (largest over time and at the end) and of smaller specks, the time of the first breakup, the gas-volume drift (marked above 2%), the centroid rise, the p slope (dp/dy of the converted p in the liquid at t = 0, over −ρ_liq·g: about 1 means the p_rgh conversion worked), the min of the stored p, and the −1 fraction. The breakup column answers the open question of how many cases pinch off.
 
 ## 3. The output file
 
-One HDF5 file, `preprocessing/data/step1_sod_pr.h5`, about 0.16 MB per case.
-
-### Shared by all cases
-
 | Path | Shape | Type | What it is |
 |---|---|---|---|
-| `/grid/x_edges` | [513] | float64 | cell edges, 0 to 1 |
-| `/grid/x_centers` | [512] | float64 | cell centres; Δx = 1/512 |
-| `/grid/t` | [121] | float64 | snapshot times 0, 0.002, …, 0.24 |
-| `/splits/train` | [64] | int | case ids in the training set |
-| `/splits/val` | [8] | int | validation |
-| `/splits/test_id` | [16] | int | test, r inside the training range [2, 10] |
-| `/splits/test_ood` | [16] | int | test, r outside it, (10, 16] |
+| `/grid/x`, `/grid/y` | [128], [256] | float64 | cell-centre coordinates (m) |
+| `/grid/t` | [61] | float64 | snapshot times 0, 0.05, …, 3 (s) |
+| `/splits/train`, `val`, `test_id`, `test_ood` | [n] | int | simulation ids (the number in `bubble_%03i`) |
+| `/cases/<id>/W` | [61, 128, 256, 4] | float32 | (ρ, u, v, p + p_offset) cell averages; p is the real pressure (from p_rgh) |
+| `/cases/<id>/alpha` | [61, 128, 256] | float32 | gas volume fraction (the cell average of the gas indicator) |
+| `/cases/<id>/jump_flags_x` | [61, 127, 256] | int8 | faces normal to x: 1 interface, 0 none, −1 ignore |
+| `/cases/<id>/jump_flags_y` | [61, 128, 255] | int8 | faces normal to y: same |
+| `/cases/<id>/classes` | [61, 128, 256] | int8 | 0 liquid, 1 gas, −1 ignore |
 
-File attributes: everything from the raw file (γ, x0, grid sizes, scheme, the generation YAML as `config_yaml`, …), plus `raw_file` (the input path), `T_train` = 0.16, `preprocessing_config` (the preprocessing YAML used, as text) and `class_table` = `['left', 'left_shocked', 'right', 'right_shocked']` (the name of each class id, so K = 4).
+Case groups are named by simulation id (`000` to `127`, `900` to `924`), so `f'{i:03d}'` on a split entry finds the group, as in the Riemann file. Case attributes: `split`, `logvis` [2] (log₁₀ ν₁, log₁₀ ν₂), `sim_id`, `source_file`, and the printed checks (`n_bubbles_max`, `n_bubbles_end`, `n_specks_max`, `t_breakup_idx` (−1 for never), `vol_drift`, `rise`, `p_slope`, `p_min`, `ignored`). File attributes: `class_table` (`liquid`, `gas`), `variables`, `raw_channel_names`, `raw_channel_units`, `alpha_is_gas`, `raw_pressure` (`p_rgh`), `p_offset`, `dt`, `T_train` (3.0 s: the full run, so breakup is in training; no held-out time band), `rho_liquid`, `rho_gas`, `g`, `sigma`, `gas_area_frac`, `Lx`, `Ly`, `ood_param`, `ood_edge`, `preprocessing_config`.
 
-### Per case: `/cases/000` … `/cases/103`
+Each case is about 48 MB in memory (W 32 MB, alpha 8 MB, labels 8 MB). Train is about 87 cases, so about 4 GB.
 
-| Path | Shape | Type | What it is | Use |
-|---|---|---|---|---|
-| `W_fv` | [121, 512, 3] | float32 | FV solution, (ρ, v, p) cell averages | field target |
-| `jump_flags` | [121, 511] | int8 | per face: 1 = jump, 0 = no jump, −1 = ignore | geometry target |
-| `classes` | [121, 512] | int8 | per cell: class 0 to 3 (see `class_table`), −1 = ignore | geometry target (cross-entropy) |
-| `U_exact` | [121, 512, 3] | float32 | exact solution, (ρ, ρv, E) cell averages | evaluation only |
+## 4. What the training loader needs (for the model thread)
 
-Attributes: `r` (pressure ratio, the encoder's input), `mu` = log r, `left` and `right` (the initial (ρ, v, p) states), `split`, `dt_solver` and `cfl_actual`.
-
-### How to index
-
-- **Array order is [time, cell, variable]**: `W_fv[j, i, k]` is variable k (0 = ρ, 1 = v, 2 = p) in cell i at time `t[j]`.
-- **Faces:** `jump_flags[j, i]` is the face between cells i and i + 1, at x = `x_edges[i + 1]`.
-- **Case ids** are the strings `"000"` to `"103"`. The split lists hold the same ids as integers, so use `f"{i:03d}"`.
-- **Values are cell averages** over `[x_edges[i], x_edges[i+1]]`, not point values.
-- **Time bands:** train and select models on t ≤ `T_train` = 0.16 (the first 81 snapshots). 0.16 < t ≤ 0.24 is held out for the later extrapolation-in-time test.
-- **Normalized inputs** x̃ = 2x − 1 and t̃ = t / T_train are computed in your loader, not stored.
-
----
-
-## 4. Reading it
-
-One case:
-
-```python
-import h5py, numpy as np
-
-f = h5py.File('preprocessing/data/step1_sod_pr.h5', 'r')
-x  = f['grid/x_centers'][()]                 # [512]
-xf = f['grid/x_edges'][1:-1]                 # [511]  face positions
-t  = f['grid/t'][()]                         # [121]
-
-case  = f['cases/000']
-r     = case.attrs['r']                      # float
-W     = case['W_fv'][()]                     # [121, 512, 3]  rho, v, p
-flags = case['jump_flags'][()]               # [121, 511]     1 / 0 / -1
-classes = case['classes'][()]                # [121, 512]     0..3 / -1
-rho, v, p = W[..., 0], W[..., 1], W[..., 2]  # each [121, 512]
-
-# shock and contact positions at t = 0.1
-j = np.argmin(abs(t - 0.1))
-print(xf[flags[j] == 1])                     # two positions
-```
-
-A whole split, as stacked arrays for training:
-
-```python
-T_train = f.attrs['T_train']
-use = t <= T_train + 1e-12                                   # [121] bool, first 81 snapshots
-
-ids   = [f'{i:03d}' for i in f['splits/train'][()]]
-r     = np.array([f['cases'][c].attrs['r'] for c in ids])    # [64]
-W     = np.stack([f['cases'][c]['W_fv'][use] for c in ids])  # [64, 81, 512, 3]
-flags = np.stack([f['cases'][c]['jump_flags'][use] for c in ids])   # [64, 81, 511]
-
-x_tilde = 2 * x - 1                                          # [512]
-t_tilde = t[use] / T_train                                   # [81]
-face_used = flags >= 0                                       # mask for the geometry loss
-```
-
-As PyTorch tensors: `torch.from_numpy(W)` gives a float32 tensor of the same shape, and `torch.from_numpy(flags).long()` gives the flags. The whole training split is about 35 MB in memory, so it fits easily.
+`neural-chart-2d/train/dataset.py` reads this file almost as it is. These are the differences:
+- **Non-square grid.** `_normalize` maps x to [−1, 1] over Lx = 1 and y to [−1, 1] over Ly = 2, which stretches y by 2 relative to x. If you want equal scales, map both by the same length. `xy_cell` is [128·256, 2]. The encoder's `N_grid` and the `dx` in `neural_chart.py` assume a square grid.
+- **`r`.** The loader reads the case attribute `p_ratio`. Read `logvis` [2] here instead. These are the two log-ν input channels, broadcast as constant fields at the encoder input if you want them as channels.
+- **`T_train`** = 3.0 s (the full run, so breakup is trained on) and `dt` = 0.05 s instead of 0.2 and 0.005. Set `t0` (rollout start) to 0.05 or 0: there's no wave-separation delay.
+- **`alpha`** is a new dataset, for the cell-average α loss.
+- The Riemann loader's `flags_x[:, 0, 0] >= 0` "used snapshot" test still works (flags are 0 or 1 when `t_min` = 0).

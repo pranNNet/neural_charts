@@ -1,0 +1,49 @@
+# Training settings for the one-region localfield baseline, read by train/trainloop.py (python -m train.trainloop
+# --cfg baseline). The same file as configs/models_cfg/free/train_config.yaml, so both arms get the same schedule
+# (D10). The baseline has no geometry, so it skips stage 1 and runs field then finetune (L1 only). ⚑ = guess to tune.
+
+data:
+  t0: 0.0               # first input time (s). t = 0 is usable: the bubble starts sharp and at rest
+  max_cases: null       # cases per split; set small (or --max_cases) for a quick local run
+  points_per_snapshot: 4096   # stages 2-3: cells per snapshot (1024 blocks of 2x2) of 32,768; null = every cell. ⚑
+  near_cells: 3         # a block counts as near the interface within this many cells of a flagged face (n or n+1)
+  near_frac: 0.5        # share of blocks drawn near the interface; the loss is reweighted to stay a full-grid average. ⚑
+  val_stride: 2         # validate on every 2nd pair of each val case (every cell), to halve the val cost
+
+split:
+  train:
+    batch_size: 32      # stage 1: 32 x 32,768 = 1M cells per step (as 64 x 16,384 in 2D Riemann); stages 2-3: 131k points
+  validate:
+    batch_size: 4
+
+geometry:               # stage 1: LevelSetsNet (its CNN included), CE + boundary loss at t_n (D8)
+  epochs: 40            # ⚑ quick schedule (D10): ~6.6k steps; the full one is 130 (~21k)
+  lr: 1.0e-3
+  lr_min: 1.0e-5
+  warmup_steps: 2000
+  lambda_ce: 1.0        # ⚑ class CE weight; the boundary loss has weight 1
+
+field:                  # stage 2: FieldNet (its CNN included), normalized L1 at t_n+1; geometry frozen
+  epochs: 100           # ⚑ quick schedule (D10): ~16.5k steps; the full one is 320 (~53k)
+  lr: 1.0e-3            # ⚑ 2D Riemann used 2e-3; at 2e-3 the synthetic check spiked (u off by 100x std, batch 2), 5e-4 was smooth
+  lr_min: 1.0e-5
+  warmup_steps: 2000
+
+finetune:               # stage 3: geometry + FieldNet, CNNs included
+  epochs: 40            # ⚑ quick schedule (D10): ~6.6k steps; the full one is 130 (~21k)
+  geo_lr: 3.0e-5        # ⚑ D9: the 1D localfield value (the 1D geometry grad blew up at 1e-4 in stage 3); multiphase used 1e-4
+  field_lr: 1.0e-4
+  lr_min: 1.0e-6
+  lambda_ce: 0.1        # ⚑ CE + boundary loss at n and on the advected scores at n+1
+  lambda_alpha: 1.0     # ⚑ L1 of the cut-cell gas fraction against alpha at n+1 (a data loss); trains the
+                        # geometry below the cell scale. 0 turns it off (still logged)
+
+misc:
+  grad_clip: 1.0
+  noise_std: 0.01       # ⚑ input noise in stages 2-3, as a fraction of each variable's training std
+  val_every: 10         # epochs
+  log_every: 10         # steps
+
+path:
+  data_path: ./data/rising_bubble.h5    # preprocessing.build_dataset output, relative to where you run
+  save_path: ./results/models

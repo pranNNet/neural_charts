@@ -1,0 +1,58 @@
+# One-region localfield baseline for the rising bubble (D6): no geometry, the same field CNN as the free arm, one
+# local FieldNet with K = 1, N_e = 1 and the INR widened to 211. 501,116 parameters (field CNN 276,272 + INR 224,844)
+# against 500,994 for configs/models_cfg/free (+0.02%).
+name: localfield_2D_bubble_baseline
+architecture:
+  ablation:
+    geometry: none      # levelset | none
+    jump_mode: free     # not read without geometry. free (main bubble arm: no field constraint; fronts still move with s = v.n) | on (the
+                        # interface constraint in model/phase_interface.py; needs kappa, see PLAN.md caveat C1)
+    head: softplus      # softplus | linear
+  N_grid: [128, 256]    # [Nx, Ny], x along the first grid axis as the data stores it. Cells must be square (Lx/Nx = Ly/Ny)
+  input_channels: 6     # CNN input (D2): rho, u, v, p + two constant log10 nu fields, standardized by model.w_mean / w_std
+
+geometry:
+  feature_cnn:          # LOCAL GEOMETRY (D3): Conv2d, stride 1, replicate padding; replaces Fourier(x~) + z_geo
+    conv_channels: [32, 32, 32]   # ⚑ guess; plus a last linear conv into N_feat, so 4 layers (81,728 parameters)
+    N_feat: 32          # ⚑ guess
+    kernel: 5           # 4 layers x (kernel // 2) = +-8 cells receptive field
+  read: bspline         # bilinear | bspline: how phi reads the features at a point. bspline (cubic B-spline, C2) gives
+                        # continuous normals and kappa (PLAN.md C1, C2); compare arms only at the same read
+  geometrynet:
+    hidden_layers: [128, 128, 128]
+    phi_output: 2       # K: 0 liquid, 1 gas (the class table). Satellite bubbles stay gas
+
+field:
+  feature_cnn:          # LOCAL FIELDS (D4): Conv2d, stride 1, replicate padding; replaces Fourier(x~) + z_field
+    conv_channels: [48, 48, 48, 48, 48]   # ⚑ guess; plus a last linear conv into N_feat, so 6 layers (276,272 parameters)
+    N_feat: 32          # C_f, ⚑ guess; also the FiLM and coeff conditioning size
+    kernel: 5           # 6 layers x 2 = +-12 cells: covers reach 6 + side_offset 3 + ~2 cells of motion
+  fieldnet:             # D5: as the multiphase arm; trunk input is delta (2), the offset from the nearest cell centre
+    regions: 2          # K (one-region arm: the model uses K = 1, N_e = 1)
+    hidden_layers: [211, 211, 211, 211]   # widened from 128 to match the free arm (PLAN.md said ~212; 211 is +0.02%, 212 +0.36%)
+    field_output: 4     # rho, u, v, p (p with the preprocessing offset, so p > 0)
+    N_e: 8
+    n_bases: 16         # ⚑ guess
+
+physics:
+  jump:
+    rule: phase           # model/phase_interface.py: s = v.n; with jump_mode on, [v] = 0 and the pressure law below
+    pressure: normal_stress   # zero | sigma_kappa | normal_stress; read only with jump_mode on
+    width: 4              # cells, as the 2D Riemann model. ⚑ guess
+    taper: 2              # cells. ⚑ guess
+  constants:              # SI, the built file's attributes (sigma, rho_liquid, rho_gas). mu = rho 10^logvis per case
+    sigma: 1.96           # N/m
+    rho_liquid: 1000.0
+    rho_gas: 1.0
+  fronts:
+    side_offset: 3        # cells, plateau read distance. checks.band_width: 1% alpha band median 2.7 cells, max 4.2
+                          # (late, low nu), so reads 3 cells out are past the half-band; width 4 >= side_offset
+  time:
+    dt: 0.05              # s, snapshot spacing. Rise speed ~0.2-0.3 m/s moves the interface ~1-2 cells per step
+  scaling:                # x~ = 2x/Lx - 1 in [-1, 1], y~ = 2y/Lx - Ly/Lx in [-2, 2] (one length scale: normals stay physical)
+    Lx: 1.0
+    Ly: 2.0
+    rho_ref: 1000.0       # output scales: W = (rho_ref, u_ref, u_ref, p_ref) * head, so the heads are O(1) and W stays SI.
+    u_ref: 0.7            # m/s, sqrt(g 2R) (Hysing's velocity scale)
+    p_ref: 4000.0         # Pa, the p_offset: p + p_offset is ~2000-4000 Pa, so the head starts near softplus(0) p_ref ~ 2800. ⚑
+    t_ref: 3.0            # s, run length (for the train loop; the model does not read it)
